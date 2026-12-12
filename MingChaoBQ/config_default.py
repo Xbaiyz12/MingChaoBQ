@@ -105,7 +105,7 @@ CONFIG_DEFAULT: Dict[str, GSC] = {
     ),
     "mcbq_site_fetch_max": GsStrConfig(
         title="单次拉取上限（张）",
-        desc="bq拉取角色 / bq拉取画师 / bq拉取表情包 一次最多拉多少张，默认100，填 0 表示不限制",
+        desc="bq拉取角色/画师单次上限，默认100，填0不限；表情包省略张数时整包拉完；再发一次接着拉",
         data="100",
     ),
     "mcbq_site_random_fallback": GsBoolConfig(

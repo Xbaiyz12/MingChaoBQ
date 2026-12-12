@@ -3,9 +3,11 @@
 import re
 import json
 import time
+import uuid
 import random
 import shutil
 import asyncio
+import difflib
 from typing import TypedDict
 from pathlib import Path
 
@@ -28,7 +30,7 @@ from .whitelist import get_group_role, set_group_role, is_group_allowed
 from .api_client import ApiPic
 from .statistics import record_poke, record_role, get_statistics
 from .utils.cache import new_cache_path
-from .utils.paths import BQ_ROOT
+from .utils.paths import BQ_ROOT, SUPPORTED_EXTS
 from .builtin_pack import ensure_pack, need_install
 from .index_generator import count_pics, load_index, rebuild_index
 from .mingchao_config import get_int, get_bool, set_config, get_str_list
@@ -190,7 +192,7 @@ _CHAR_PINYIN_MAP: dict[str, str] = {
     "lkk": "洛可可",
     "zd": "赞迪",
     "fb": "菲比",
-    "krl": "坎瑞拉",
+    "ktl": "坎特雷拉",
 }
 
 
@@ -489,8 +491,8 @@ _PER_CHAR_LIMIT = 10
 _SITE_FETCH_MAX = 100
 # 小站图片下载并发数（ticket 有时效，串行会过期；下载是主要耗时，所以开大些）
 _SITE_CONCURRENCY = 10
-# 小站清单翻页上限（每页 50 条）
-_SITE_MAX_PAGES = 20
+# 小站清单翻页上限（每页 50 条；整包 / 大画师要往下翻很多页）
+_SITE_MAX_PAGES = 100
 # 这些写法等同「画师榜」；因为 on_suffix「列表」会抢先，得在 cmd_sublist 里转回去
 _ARTIST_LIST_KEYS = {"画师", "画师榜", "画师列表", "小站画师"}
 # 小站清单里偶尔缺角色名，兜底放这里而不是丢进某个真实角色目录
@@ -661,6 +663,55 @@ async def _site_hint(keyword: str) -> str:
     )
 
 
+def _name_score(keyword: str, name: str) -> float:
+    """错字 / 字序容错：编辑相似度与字符重合度取大者（站点只做名字子串匹配）。"""
+    seq = difflib.SequenceMatcher(None, keyword, name).ratio()
+    left, right = set(keyword), set(name)
+    overlap = len(left & right) / len(left | right) if left and right else 0.0
+    return max(seq, overlap)
+
+
+def _similar_names(keyword: str, names: list[str], limit: int = 3) -> list[str]:
+    """按名字相似度找候选，给「你是不是想找」用。"""
+    if not keyword.strip():
+        return []
+    scored = sorted(
+        ((_name_score(keyword, name), name) for name in names),
+        key=lambda pair: pair[0],
+        reverse=True,
+    )
+    return [name for score, name in scored[:limit] if score >= 0.5]
+
+
+async def _fuzzy_character_names(keyword: str) -> list[str]:
+    """本地兜底找角色：英文 slug 也认，再按名字相似度推荐（错字、字序颠倒都能兜住）。"""
+    keyword = keyword.strip()
+    if not keyword:
+        return []
+    chars = await site_api.list_characters(limit=100)
+    lowered = keyword.lower()
+    hits = [c["name"] for c in chars if lowered in c["slug"].lower()]
+    for name in _similar_names(keyword, [c["name"] for c in chars]):
+        if name not in hits:
+            hits.append(name)
+    return hits[:3]
+
+
+async def _search_site(keyword: str) -> tuple[list[site_api.SiteCharacter], list[site_api.SitePack]]:
+    """角色名子串 + 包标题子串 + 命中角色名下的包，合成一份搜索结果。"""
+    chars = await site_api.search_characters(keyword, limit=10)
+    packs = await site_api.search_packs(keyword, limit=20)
+    # 关键词常只是角色名的一部分，packs?character 要精确名，所以用命中的角色名再补一轮包
+    seen = {pack["slug"] for pack in packs}
+    for char in chars[:3]:
+        for pack in await site_api.list_packs_by_character(char["name"], limit=20):
+            if pack["slug"] not in seen:
+                seen.add(pack["slug"])
+                packs.append(pack)
+    packs.sort(key=lambda p: p["count"], reverse=True)
+    return chars, packs
+
+
 @mcbq_sv.on_command(("网站搜索", "小站搜索"), to_ai="搜索呜哇小站上的角色与表情包")
 async def cmd_site_search(bot: Bot, ev: Event) -> None:
     if not is_group_allowed(ev.group_id):
@@ -671,47 +722,43 @@ async def cmd_site_search(bot: Bot, ev: Event) -> None:
         await bot.send("请提供关键词，例如：bq网站搜索 今汐")
         return
 
-    chars = await site_api.search_characters(keyword, limit=10)
-    packs = await site_api.list_packs_by_character(keyword, limit=15)
+    searched = keyword
+    note = ""
+    chars, packs = await _search_site(keyword)
     if not chars and not packs:
-        await bot.send(f"小站上没有找到与「{keyword}」相关的角色或表情包。")
-        return
+        # 站点只做名字子串匹配，错字 / 字序颠倒会落空，本地找相近的再搜一轮
+        similar = await _fuzzy_character_names(keyword)
+        if not similar:
+            await bot.send(f"小站上没有找到与「{keyword}」相关的角色或表情包。")
+            return
+        searched = similar[0]
+        note = f"没完全匹配「{keyword}」，按相近的「{searched}」搜到这些："
+        chars, packs = await _search_site(searched)
+        if not chars and not packs:
+            await bot.send(f"没找到「{keyword}」，相近的「{searched}」也没有结果，换个关键词试试。")
+            return
 
-    lines = [f"🔍 呜哇小站 · 搜索「{keyword}」"]
+    lines = [f"🔍 呜哇小站 · 搜索「{searched}」"]
+    if note:
+        lines.insert(0, note)
     if chars:
-        lines.append(f"\n【角色】匹配到 {len(chars)} 个")
+        clipped = "（仅显示前 8 个）" if len(chars) > 8 else ""
+        lines.append(f"\n【角色】匹配到 {len(chars)} 个{clipped}")
         for item in chars[:8]:
             lines.append(f"  {item['name']}：{item['count']} 张 · {item['packCount']} 个包")
     if packs:
         total = sum(item["count"] for item in packs)
-        lines.append(f"\n【表情包】{len(packs)} 个，合计 {total} 张")
-        for pack in packs[:10]:
+        clipped = "（仅显示前 8 个）" if len(packs) > 8 else ""
+        lines.append(f"\n【表情包】{len(packs)} 个，合计 {total} 张{clipped}")
+        for pack in packs[:8]:
             artist = "/".join(pack["artists"][:2]) or "官方转发"
-            lines.append(f"  {pack['title']}（{pack['count']} 张 · {artist}）")
-    lines.append(f"\n拉到本地：bq拉取角色 {keyword} 30")
-    lines.append("按画师拉取：bq拉取画师 <画师名> 30")
+            lines.append(f"  {pack['title'].strip()}（{pack['count']} 张 · {artist}）\n  slug: {pack['slug']}")
+    lines.append("\n拉取整个包：bq拉取表情包 <包名或 slug> [张数]")
+    lines.append("拉取角色：bq拉取角色 <角色名> 30")
     await bot.send("\n".join(lines))
 
-    image = await render_site_search(keyword, chars, packs)
+    image = await render_site_search(searched, chars, packs)
     await bot.send(MessageSegment.image(image))
-
-
-def _count_files(root: Path) -> int:
-    """递归数文件，用于统计跨目录的拉取结果。"""
-    if not root.exists():
-        return 0
-    return sum(1 for p in root.rglob("*") if p.is_file())
-
-
-def _role_file_counts(api_root: Path) -> dict[str, int]:
-    """每个角色目录的文件数，用来算「这次给各角色各加了几张」。"""
-    counts: dict[str, int] = {}
-    if not api_root.exists():
-        return counts
-    for role_dir in api_root.iterdir():
-        if role_dir.is_dir():
-            counts[role_dir.name] = sum(1 for p in role_dir.iterdir() if p.is_file())
-    return counts
 
 
 def _format_role_detail(added: dict[str, int], unit: str = "张", limit: int = 15) -> str:
@@ -724,6 +771,11 @@ def _format_role_detail(added: dict[str, int], unit: str = "张", limit: int = 1
         rest = sum(n for _, n in ordered[limit:])
         head += f" 等 {len(ordered) - limit} 个角色共 {rest} {unit}"
     return head
+
+
+def _role_dir_has(role_dir: Path, stem: str) -> bool:
+    """该角色目录里是否已经有这张图（文件名以站点 id 打头）。"""
+    return role_dir.exists() and next(iter(role_dir.glob(f"{stem}_*")), None) is not None
 
 
 async def _download_site_emojis(items: list[site_api.SiteEmoji], api_root: Path) -> dict[str, int]:
@@ -739,11 +791,12 @@ async def _download_site_emojis(items: list[site_api.SiteEmoji], api_root: Path)
         role = item["character"] or _UNKNOWN_ROLE
         role_dir = api_root / safe_name(role)
         stem = safe_name(item["id"])
-        if role_dir.exists() and next(iter(role_dir.glob(f"{stem}_*")), None) is not None:
+        if _role_dir_has(role_dir, stem):
             return
         role_dir.mkdir(parents=True, exist_ok=True)
-        suffix = f".{item['format']}" if item["format"] else ".gif"
-        tmp = role_dir / f"tmp_{stem}{suffix}"
+        fmt = item["format"].lower() if item["format"] else ""
+        suffix = f".{fmt}" if f".{fmt}" in SUPPORTED_EXTS else ".gif"
+        tmp = role_dir / f"tmp_{stem}_{uuid.uuid4().hex[:8]}{suffix}"
         try:
             async with sem:
                 ok = await download_to_url(item["url"], tmp)
@@ -763,17 +816,34 @@ async def _download_site_emojis(items: list[site_api.SiteEmoji], api_root: Path)
     return added
 
 
-async def _collect_site_emojis(character: str = "", artist: str = "", want: int = 20) -> list[site_api.SiteEmoji]:
-    """翻页收集清单，够数就停（emojis 每页上限 50）。"""
+async def _collect_site_emojis(
+    character: str = "",
+    artist: str = "",
+    pack: str = "",
+    want: int = 20,
+    api_root: Path | None = None,
+) -> tuple[list[site_api.SiteEmoji], int]:
+    """翻页收集清单，够数就停（emojis 每页上限 50）。
+
+    给了 api_root 就跳过本地已有的图，这样「拉 100 张」是 100 张新的；
+    再发一次同样的命令会接着往下拉，而不是从第一张重新算。
+    """
     out: list[site_api.SiteEmoji] = []
+    scanned = 0
     page = 1
     while len(out) < want and page <= _SITE_MAX_PAGES:
-        batch = await site_api.list_emojis(character=character, artist=artist, page=page)
+        batch = await site_api.list_emojis(character=character, artist=artist, pack=pack, page=page)
         if not batch:
             break
-        out.extend(batch)
+        scanned += len(batch)
+        for item in batch:
+            if api_root is not None:
+                role_dir = api_root / safe_name(item["character"] or _UNKNOWN_ROLE)
+                if _role_dir_has(role_dir, safe_name(item["id"])):
+                    continue
+            out.append(item)
         page += 1
-    return out[:want]
+    return out[:want], scanned
 
 
 async def _fetch_by_emojis(
@@ -781,14 +851,24 @@ async def _fetch_by_emojis(
     label: str,
     character: str = "",
     artist: str = "",
+    pack: str = "",
     want: int = 20,
     total_hint: int = 0,
 ) -> None:
-    """按角色/画师批量拉图：一次拿 50 条清单，再并发下载（按各自角色归档）。"""
+    """按角色/画师/表情包批量拉图：一次拿 50 条清单，再并发下载（按各自角色归档）。"""
     api_root = BQ_ROOT / API_DIR_NAME
-    emojis = await _collect_site_emojis(character=character, artist=artist, want=want)
-    if not emojis:
+    emojis, scanned = await _collect_site_emojis(
+        character=character,
+        artist=artist,
+        pack=pack,
+        want=want,
+        api_root=api_root,
+    )
+    if scanned == 0:
         await bot.send("没有取到表情清单（接口可能暂时不可用），稍后再试。")
+        return
+    if not emojis:
+        await bot.send(f"「{label}」没有新图可拉：扫了 {scanned} 张，本地都已经有了。")
         return
 
     added_map = await _download_site_emojis(emojis, api_root)
@@ -797,14 +877,42 @@ async def _fetch_by_emojis(
         await bot.send(f"「{label}」没有新增（这 {len(emojis)} 张本地都有了）。")
         return
 
-    index = await rebuild_index()
+    index: Index | None
+    try:
+        index = await rebuild_index()
+    except OSError as e:
+        logger.warning(f"[MingChaoBQ·小站] 拉取「{label}」后重建索引失败：{e}")
+        index = None
+
     hint = f"，小站共 {total_hint} 张" if total_hint else ""
     logger.info(f"[MingChaoBQ·小站] 拉取「{label}」新增 {added} 张：{added_map}")
+    if index is None:
+        await bot.send(
+            f"✅ 已拉取「{label}」{added} 张新表情（本次 {len(emojis)} 张候选{hint}），"
+            f"但索引重建失败，稍后可用 bq更新索引 重试。"
+        )
+        return
     await bot.send(
         f"✅ 已拉取「{label}」{added} 张新表情（本次 {len(emojis)} 张候选{hint}）\n"
         f"📂 各角色：{_format_role_detail(added_map)}\n"
         f"所有图按各自角色存入 API/<角色>/，当前索引共 {count_pics(index)} 张。"
     )
+
+
+def _parse_fetch_want(token: str | None, total: int, default: int = 20) -> tuple[int, str]:
+    """拉取张数：省略=default，数字=该数字，「全部」=整包，都受 mcbq_site_fetch_max 限制。
+
+    第二个返回值是要拼进回执的提示（写错张数时说明实际按多少拉），正常为空串。
+    """
+    cap = _site_fetch_max()
+    if token is None:
+        return min(default, cap), ""
+    if token.isdigit():
+        return min(max(int(token), 1), cap), ""
+    if token in ("全部", "所有", "all", "ALL"):
+        return (min(total, cap) if total > 0 else cap), ""
+    fallback = min(default, cap)
+    return fallback, f"没看懂张数「{token}」，按 {fallback} 张拉取。"
 
 
 @mcbq_admin_sv.on_command(
@@ -814,22 +922,33 @@ async def _fetch_by_emojis(
 async def cmd_fetch_role(bot: Bot, ev: Event) -> None:
     args = ev.text.strip().split()
     if not args:
-        await bot.send("请提供角色名，例如：bq拉取角色 今汐 30")
+        await bot.send("请提供角色名，例如：bq拉取角色 今汐 30（发「全部」拉完整角色）")
         return
 
     role = args[0]
-    want = 20
-    if len(args) > 1 and args[1].isdigit():
-        want = min(max(int(args[1]), 1), _site_fetch_max())
+    want_token = args[1] if len(args) > 1 else None
 
     chars = await site_api.search_characters(role, limit=5)
     hit = next((c for c in chars if c["name"] == role), chars[0] if chars else None)
     if hit is None:
+        similar = await _fuzzy_character_names(role)
+        if similar:
+            await bot.send(
+                f"小站上没有找到「{role}」。你是不是想找：{'、'.join(similar)}？\n"
+                f"可用 bq拉取角色 {similar[0]} 30 再试。"
+            )
+            return
         await bot.send(f"小站上没有找到「{role}」，可先用 bq网站搜索 {role} 看看。")
         return
     role_name = hit["name"]
+    want, want_note = _parse_fetch_want(want_token, hit["count"])
+    notice = ""
+    if role_name != role:
+        notice += f"没找到「{role}」，按小站匹配到的「{role_name}」拉取。\n"
+    if want_note:
+        notice += f"{want_note}\n"
     await bot.send(
-        f"📥 开始拉取「{role_name}」：目标 {want} 张，小站共 {hit['count']} 张（已经下过的会自动跳过），请稍候…"
+        f"{notice}📥 开始拉取「{role_name}」：目标 {want} 张，小站共 {hit['count']} 张（已经下过的会自动跳过），请稍候…"
     )
     await _fetch_by_emojis(bot, role_name, character=role_name, want=want, total_hint=hit["count"])
 
@@ -839,38 +958,75 @@ async def cmd_fetch_role(bot: Bot, ev: Event) -> None:
     to_ai="从呜哇小站按画师拉取表情到本地并重建索引（仅主人可用）",
 )
 async def cmd_fetch_artist(bot: Bot, ev: Event) -> None:
-    args = ev.text.strip().split()
-    if not args:
+    raw = ev.text.strip()
+    if not raw:
         await bot.send("请提供画师名（可用 bq画师列表 查看），例如：bq拉取画师 腐朽的书 30")
         return
 
-    artist = args[0]
-    want = 20
-    character = ""
-    # 形如：bq拉取画师 <画师> [角色] [张数]
-    if len(args) > 1:
-        if args[1].isdigit():
-            want = min(max(int(args[1]), 1), _site_fetch_max())
-        else:
-            character = args[1]
-            if len(args) > 2 and args[2].isdigit():
-                want = min(max(int(args[2]), 1), _site_fetch_max())
-
     artists = await site_api.list_artists(limit=100)
+    names = [a["name"] for a in artists]
+    artist = ""
+    rest = ""
+    # 画师名可能带空格（如 MIX CRAFT），按已知名字最长前缀切，避免只取第一个词
+    for name in sorted(names, key=len, reverse=True):
+        stripped = _strip_prefix(raw, name)
+        if stripped is not None:
+            artist = name
+            rest = stripped
+            break
+
+    if not artist:
+        artist = raw
+        tail = artist.split()[-1]
+        if tail.isdigit() or tail in ("全部", "所有", "all", "ALL"):
+            artist = artist.rsplit(None, 1)[0]
+
+    want_token: str | None = None
+    character = ""
+    tokens = rest.split()
+    if tokens:
+        last = tokens[-1]
+        if last.isdigit() or last in ("全部", "所有", "all", "ALL"):
+            want_token = last
+            tokens = tokens[:-1]
+        if tokens:
+            character = " ".join(tokens)
+
     hit = next((a for a in artists if a["name"] == artist), None)
     if hit is None:
-        near = "、".join(a["name"] for a in artists[:10])
+        similar = _similar_names(artist, names)
+        if similar:
+            await bot.send(
+                f"小站上没有叫「{artist}」的画师。你是不是想找：{'、'.join(similar)}？\n"
+                f"可用 bq拉取画师 {similar[0]} 30 再试（bq画师列表 可看全部）。"
+            )
+            return
+        near = "、".join(names[:10])
         await bot.send(f"小站上没有叫「{artist}」的画师。部分画师：{near}（可用 bq画师列表 看全部）")
         return
 
     if character:
-        label = f"{hit['name']} 画的 {character}"
-        await bot.send(f"📥 开始拉取「{label}」：目标 {want} 张（已经下过的会自动跳过），请稍候…")
-        await _fetch_by_emojis(bot, label, character=character, artist=hit["name"], want=want)
+        chars = await site_api.search_characters(character, limit=5)
+        char_hit = next((c for c in chars if c["name"] == character), chars[0] if chars else None)
+        if char_hit is None:
+            await bot.send(
+                f"小站上找不到角色「{character}」（画师 {hit['name']} 名下），"
+                f"可用 bq网站搜索 {character} 看看。"
+            )
+            return
+        char_name = char_hit["name"]
+        want, want_note = _parse_fetch_want(want_token, hit["count"])
+        notice = f"{want_note}\n" if want_note else ""
+        label = f"{hit['name']} 画的 {char_name}"
+        await bot.send(f"{notice}📥 开始拉取「{label}」：目标 {want} 张（已经下过的会自动跳过），请稍候…")
+        await _fetch_by_emojis(bot, label, character=char_name, artist=hit["name"], want=want)
         return
 
+    want, want_note = _parse_fetch_want(want_token, hit["count"])
+    notice = f"{want_note}\n" if want_note else ""
     await bot.send(
-        f"📥 开始按画师拉取「{hit['name']}」：目标 {want} 张，小站共 {hit['count']} 张（已经下过的会自动跳过），请稍候…"
+        f"{notice}📥 开始按画师拉取「{hit['name']}」：目标 {want} 张，"
+        f"小站共 {hit['count']} 张（已经下过的会自动跳过），请稍候…"
     )
     await _fetch_by_emojis(bot, hit["name"], artist=hit["name"], want=want, total_hint=hit["count"])
 
@@ -936,22 +1092,93 @@ async def cmd_artist_list(bot: Bot, ev: Event) -> None:
     await bot.send(MessageSegment.image(image))
 
 
-async def _find_site_pack(key: str) -> site_api.SitePack | None:
-    """按 slug 或标题找包。packs 接口不支持关键字搜索，只能全量翻页本地匹配。"""
-    needle = key.strip().lower()
+async def _search_site_packs(key: str) -> list[site_api.SitePack]:
+    """按 slug / 标题找包，精确命中的排最前，返回全部候选供用户选择。
+
+    站点 packs 支持 q 参数（标题子串），不再全站翻页猜；q 落空时兜底扫一遍全站。
+    """
+    needle = key.strip()
     if not needle:
-        return None
-    for page in range(1, 5):
-        packs = await site_api.list_packs(page=page, size=100)
-        if not packs:
+        return []
+    lowered = needle.lower()
+
+    def rank(pack: site_api.SitePack) -> tuple[int, int]:
+        slug = pack["slug"].lower()
+        title = pack["title"].strip().lower()
+        if slug == lowered or title == lowered:
+            return (0, 0)
+        return (1, -pack["count"])
+
+    packs = await site_api.search_packs(needle, limit=50)
+    if packs:
+        return sorted(packs, key=rank)
+    for page in range(1, 6):
+        batch = await site_api.list_packs(page=page, size=100)
+        if not batch:
             break
-        for pack in packs:
-            if pack["slug"].lower() == needle:
-                return pack
-        for pack in packs:
-            if needle in pack["title"].strip().lower():
-                return pack
-    return None
+        hits = [p for p in batch if lowered in p["slug"].lower() or lowered in p["title"].strip().lower()]
+        if hits:
+            return sorted(hits, key=rank)
+    return []
+
+
+async def _pack_miss_hint(key: str) -> str:
+    """没搜到包时尽量给有用的线索：相近角色 + 该角色名下的包。"""
+    chars = await site_api.search_characters(key, limit=5)
+    if not chars:
+        similar = await _fuzzy_character_names(key)
+        if similar:
+            hint = "、".join(similar)
+            return f"没有找到表情包「{key}」。你是不是想搜：{hint}？\n可先用 bq网站搜索 {similar[0]} 看看。"
+        return f"没有找到表情包「{key}」，可先用 bq网站搜索 {key} 看看包名。"
+
+    lines = [f"没有找到标题含「{key}」的表情包，但小站有这个角色："]
+    for char in chars[:3]:
+        lines.append(f"  {char['name']}：{char['count']} 张 · {char['packCount']} 个包")
+    packs = await site_api.list_packs_by_character(chars[0]["name"], limit=10)
+    if packs:
+        lines.append("\n该角色的表情包：")
+        for pack in packs[:6]:
+            lines.append(f"  {pack['title'].strip()}（{pack['count']} 张）\n    slug: {pack['slug']}")
+    slug_hint = packs[0]["slug"] if packs else "<包名或 slug>"
+    lines.append(f"\n拉取：bq拉取表情包 {slug_hint}，或 bq拉取角色 {chars[0]['name']} 30")
+    return "\n".join(lines)
+
+
+async def _pick_pack(bot: Bot, candidates: list[site_api.SitePack]) -> site_api.SitePack | None:
+    """多个包时列出来让用户回复编号或 slug，避免默认只拉最大的那个。"""
+    if len(candidates) == 1:
+        return candidates[0]
+
+    shown = min(len(candidates), 10)
+    if len(candidates) > shown:
+        first_line = (
+            f"找到 {len(candidates)} 个表情包（仅列出前 {shown} 个，其余可直接发 slug），"
+            "回复编号选择要拉取的："
+        )
+    else:
+        first_line = f"找到 {len(candidates)} 个表情包，回复编号选择要拉取的："
+    lines = [first_line]
+    for index, pack in enumerate(candidates[:shown], start=1):
+        artist = "/".join(pack["artists"][:2]) or "官方转发"
+        lines.append(f"{index}. {pack['title'].strip()}（{pack['count']} 张 · {artist}）")
+        lines.append(f"   slug: {pack['slug']}")
+    lines.append("\n也可以直接发：bq拉取表情包 <slug> <张数>")
+    await bot.send("\n".join(lines))
+
+    resp = await bot.receive_resp("请回复要拉取的表情包编号，例如：1", timeout=45)
+    if resp is None:
+        await bot.send("已超时，重新发送命令即可。")
+        return None
+    answer = resp.text.strip()
+    for pack in candidates:
+        if pack["slug"] == answer:
+            return pack
+    picked = _parse_emotion_choice(answer, shown)
+    if picked is None:
+        await bot.send(f"没看懂「{answer or '空消息'}」，请回复 1 ~ {shown}，或直接发 slug。")
+        return None
+    return candidates[picked]
 
 
 @mcbq_admin_sv.on_command(
@@ -959,54 +1186,40 @@ async def _find_site_pack(key: str) -> site_api.SitePack | None:
     to_ai="从呜哇小站按指定表情包拉取表情到本地（仅主人可用）",
 )
 async def cmd_fetch_pack(bot: Bot, ev: Event) -> None:
-    args = ev.text.strip().split()
-    if not args:
-        await bot.send("请提供包名或 slug，例如：bq拉取表情包 wuwa-1-jinhsi")
+    tokens = ev.text.strip().split()
+    if not tokens:
+        await bot.send("请提供包名或 slug，例如：bq拉取表情包 露希尔")
         return
 
-    key = args[0]
-    want = 20
-    if len(args) > 1 and args[1].isdigit():
-        want = min(max(int(args[1]), 1), _site_fetch_max())
+    key = " ".join(tokens)
+    want: int | None = None
+    if len(tokens) > 1 and tokens[-1].isdigit():
+        key = " ".join(tokens[:-1])
+        want = max(int(tokens[-1]), 1)
 
-    hit = await _find_site_pack(key)
+    candidates = await _search_site_packs(key)
+    if not candidates:
+        await bot.send(await _pack_miss_hint(key))
+        return
+
+    hit = await _pick_pack(bot, candidates)
     if hit is None:
-        await bot.send(f"没有找到表情包「{key}」，可先用 bq网站搜索 {key} 看看包名。")
         return
 
-    pack_slug = hit["slug"]
+    total = hit["count"]
+    # 省略张数=整包拉完：用户既然选了包，就应该一次拉全（包一般几百张）
+    target = min(want, total) if want is not None else total
+    if target <= 0:
+        await bot.send(f"表情包「{hit['title'].strip()}」没有可拉取的图片。")
+        return
+
     role_hint = "/".join(hit["characters"][:3]) or "各角色"
-    await bot.send(f"📥 开始拉取表情包「{hit['title']}」（小站共 {hit['count']} 张，涉及 {role_hint}），请稍候…")
-
-    api_root = BQ_ROOT / API_DIR_NAME
-    before_map = await to_thread(_role_file_counts)(api_root)
-
-    seen: set[str] = set()
-    target_count = min(want, hit["count"]) if hit["count"] else want
-    rounds = 0
-    while len(seen) < target_count and rounds < want * 3:
-        rounds += 1
-        data = await _fetch_unblocked(pack=pack_slug)
-        if data is None:
-            break
-        seen.add(data["name"])
-
-    after_map = await to_thread(_role_file_counts)(api_root)
-    added_map = {
-        role: count - before_map.get(role, 0) for role, count in after_map.items() if count > before_map.get(role, 0)
-    }
-    added = sum(added_map.values())
-    if added == 0:
-        await bot.send("没有拉到新表情（可能都已在本地，或接口暂时不可用）。")
-        return
-
-    index = await rebuild_index()
-    logger.info(f"[MingChaoBQ·小站] 拉取表情包「{hit['title']}」新增 {added} 张：{added_map}")
+    extra = f"，拉完本地还差 {total - target} 张，再发一次会接着往下拉" if target < total else ""
     await bot.send(
-        f"✅ 已拉取表情包「{hit['title']}」{added} 张\n"
-        f"📂 各角色：{_format_role_detail(added_map)}\n"
-        f"所有图按各自角色存入 API/<角色>/，当前索引共 {count_pics(index)} 张。"
+        f"📥 开始拉取表情包「{hit['title'].strip()}」：共 {total} 张，本次拉取 {target} 张"
+        f"{extra}\n涉及 {role_hint}，已下过的会自动跳过，请稍候…"
     )
+    await _fetch_by_emojis(bot, hit["title"].strip(), pack=hit["slug"], want=target, total_hint=total)
 
 
 def _parse_burst_args(command: str, raw_text: str) -> tuple[int, str]:
@@ -1072,7 +1285,7 @@ async def _send_burst_items(bot: Bot, items: list[PicEntry | ApiPic]) -> None:
                 for role in node_roles:
                     await record_role(role)
                 return
-            except Exception as e:
+            except (OSError, RuntimeError) as e:
                 logger.warning(f"[MingChaoBQ·连发] 合并转发失败，降级为单发: {e}")
 
     # 降级或未开启合并转发：逐张单发
@@ -1084,9 +1297,13 @@ async def _send_burst_items(bot: Bot, items: list[PicEntry | ApiPic]) -> None:
         await asyncio.sleep(0.3)
 
 
-@mcbq_sv.on_command(("连发", "连发表情", "三连", "五连", "来三张", "来五张"), to_ai="连发多张鸣潮表情包（1-5张）")
+@mcbq_sv.on_command(("连发", "三连", "五连", "来三张", "来五张"), to_ai="连发多张鸣潮表情包（1-5张）")
 async def cmd_burst(bot: Bot, ev: Event) -> None:
     if not is_group_allowed(ev.group_id):
+        return
+
+    # 以「列表」结尾的交给 on_suffix「列表」处理，否则同一条消息会回两遍
+    if ev.text.strip().endswith("列表"):
         return
 
     count, keyword = _parse_burst_args(ev.command, ev.text)
@@ -1629,27 +1846,24 @@ async def _confirm_local_name(bot: Bot, kind: str, raw: str, choices: list[str])
     return answer
 
 
-@mcbq_admin_sv.on_command(
+@mcbq_sv.on_command(
     (
         "添加表情",
         "导入表情",
         "上传表情",
         "传表情",
         "加表情",
-        "bq添加表情",
-        "bq导入表情",
-        "bq上传表情",
         "鸣潮添加表情",
         "添加鸣潮表情",
         "上传鸣潮表情",
         "传鸣潮表情",
     ),
-    to_ai="添加表情包到本地表情库（需管理权限）",
+    to_ai="添加表情包到本地表情库（权限由 mcbq_upload_pm 控制）",
 )
 async def cmd_add_pic(bot: Bot, ev: Event) -> None:
     required_pm = get_int("mcbq_upload_pm", 0)
     if ev.user_pm > required_pm:
-        logger.debug(f"[MingChaoBQ·导入] 权限不足: user_pm={ev.user_pm} > required_pm={required_pm}")
+        await bot.send(f"权限不足：添加表情需要权限等级 ≤ {required_pm}（当前 {ev.user_pm}）。")
         return
 
     index = await load_index()
