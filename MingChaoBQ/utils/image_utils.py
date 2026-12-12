@@ -31,10 +31,9 @@ def get_font(size: int) -> FontType:
     for path in _FONT_CANDIDATES:
         if path.exists():
             font = ImageFont.truetype(str(path), size)
-            set_axes = getattr(font, "set_variation_by_axes", None)
-            if callable(set_axes):
+            if isinstance(font, ImageFont.FreeTypeFont):
                 try:
-                    set_axes([630.0])
+                    font.set_variation_by_axes([630.0])
                 except (OSError, ValueError, TypeError):
                     pass
             return font

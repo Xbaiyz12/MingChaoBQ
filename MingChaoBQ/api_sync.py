@@ -14,9 +14,9 @@ API_DIR_NAME = "API"
 
 
 def safe_name(name: str) -> str:
-    """把远端可控的字符串变成安全目录/文件名：去分隔符、去 . 与空白、限长。"""
+    """把远端可控的字符串变成安全目录/文件名：去分隔符与 glob 元字符、去 . 与空白、限长。"""
     cleaned = name
-    for ch in '\\/:*?"<>|':
+    for ch in '\\/:*?"<>|[]':
         cleaned = cleaned.replace(ch, "_")
     cleaned = "".join(c for c in cleaned if c.isprintable()).strip().strip(".")
     return cleaned[:64] or "未命名"

@@ -55,7 +55,12 @@ def _make_pic(file_path: Path, is_api: bool = False) -> PicEntry:
 
 
 def _list_imgs(directory: Path) -> list[Path]:
-    return sorted(f for f in directory.iterdir() if f.is_file() and f.suffix.lower() in SUPPORTED_EXTS)
+    # tmp_ 是下载/覆盖过程中的半成品，进程被杀后会残留，不能算进索引
+    return sorted(
+        f
+        for f in directory.iterdir()
+        if f.is_file() and f.suffix.lower() in SUPPORTED_EXTS and not f.name.startswith("tmp_")
+    )
 
 
 def generate_index() -> Index:

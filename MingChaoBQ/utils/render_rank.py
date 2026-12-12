@@ -52,12 +52,14 @@ def render_rank(
     summary_extra: str = "",
     keep_order: bool = False,
     group_of: dict[str, str] | None = None,
+    total: int | None = None,
 ) -> Path:
     """渲染一张榜单图。labels 给某行加主/副标题，avatars 有则显示圆形头像。
 
     dim 里的名字整行画成浅色（用于「本地还没有、需要拉取」这类对比）；
     keep_order=True 时按传入顺序展示，不再按数量重排；
-    group_of 给出每行的分组名，分组变化处会插一条带色条的小标题。
+    group_of 给出每行的分组名，分组变化处会插一条带色条的小标题；
+    total 显式指定顶部「共 N 张」的合计（角色行与包行混排时避免重复计数）。
     """
     shown = rows[:MAX_ROWS] if keep_order else sorted_rows(rows)[:MAX_ROWS]
     group_row_count = 0
@@ -84,8 +86,8 @@ def render_rank(
         width=2,
     )
     draw.text((PADDING + 24, PADDING + 20), title, font=title_font, fill=TEXT)
-    total = sum(value for _, value in rows)
-    summary = f"共 {total} {unit} · 显示前 {len(shown)} 项" if shown else "暂无数据"
+    summary_total = total if total is not None else sum(value for _, value in rows)
+    summary = f"共 {summary_total} {unit} · 显示前 {len(shown)} 项" if shown else "暂无数据"
     if summary_extra:
         summary = f"{summary} · {summary_extra}"
     draw.text((PADDING + 26, PADDING + 62), summary, font=muted_font, fill=MUTED)

@@ -62,14 +62,33 @@ async def render_site_artists(artists: list[SiteArtist], local_counts: dict[str,
 
 
 async def render_site_search(keyword: str, chars: list[SiteCharacter], packs: list[SitePack]) -> Path:
-    """搜索结果：角色与相关表情包放在同一张榜里，角色在前。"""
+    """搜索结果：角色与相关表情包分组展示，角色在前。
+
+    角色行与包行有重叠（包里的图也算进角色张数），合计只按角色算，避免翻倍。
+    """
     rows: list[tuple[str, int]] = []
     labels: dict[str, tuple[str, str]] = {}
+    group_of: dict[str, str] = {}
     for char in chars:
         key = f"角色 · {char['name']}"
         rows.append((key, char["count"]))
         labels[key] = (char["name"], f"{char['packCount']} 个包")
+        group_of[key] = "角色"
     for item in _pack_rows(packs[:_MAX_PACK_ROWS]):
         rows.append(item)
         labels[item[0]] = (item[0], "表情包")
-    return await render_rank(f"呜哇小站 · 搜索「{keyword}」", rows, "site-search", "张", labels)
+        group_of[item[0]] = "表情包"
+    total = sum(char["count"] for char in chars) if chars else sum(item["count"] for item in packs)
+    return await render_rank(
+        f"呜哇小站 · 搜索「{keyword}」",
+        rows,
+        "site-search",
+        "张",
+        labels,
+        None,
+        None,
+        "",
+        keep_order=True,
+        group_of=group_of,
+        total=total,
+    )
