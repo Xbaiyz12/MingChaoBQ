@@ -92,7 +92,7 @@ async def get_help(user_pm: int) -> Path:
         help_bg=load_bg("mcbq_help_bg"),
         footer=build_footer("dark"),
         icon_path=DATA_ICON_DIR,
-        column=5,
+        column=3,
         pm=user_pm,
         enable_cache=False,
     )
