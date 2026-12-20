@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 
 from gsuid_core.pool import to_thread
+from gsuid_core.logger import logger
 
 from .api_client import DEFAULT_BASE, DEFAULT_RANDOM_PATH, DEFAULT_CHARACTER_PARAM, ApiPic, BqApiClient
 from .utils.paths import BQ_ROOT
@@ -54,8 +55,11 @@ def clean_tmp_files(root: Path) -> int:
     removed = 0
     for path in root.rglob("tmp_*"):
         if path.is_file():
-            path.unlink(missing_ok=True)
-            removed += 1
+            try:
+                path.unlink(missing_ok=True)
+                removed += 1
+            except OSError as e:
+                logger.warning(f"[MingChaoBQ·索引] 清理临时文件失败: {e!r}")
     return removed
 
 
@@ -95,8 +99,11 @@ async def save_api_pic_to_local(data: ApiPic) -> Path | None:
         shutil.move(tmp_path, final_path)
         return final_path
     finally:
-        # 下载被超时取消时也要清掉临时文件，否则残留会越积越多
-        tmp_path.unlink(missing_ok=True)
+        # 下载被超时取消时也要清掉临时文件；句柄没释放时清理失败不能盖住原始异常
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(f"[MingChaoBQ·保存] 临时文件清理失败: {e!r}")
 
 
 async def fetch_and_save(role: str = "", artist: str = "", pack: str = "") -> ApiPic | None:

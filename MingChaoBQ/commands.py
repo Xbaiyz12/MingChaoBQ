@@ -141,6 +141,10 @@ async def _try_api(role: str = "") -> ApiPic | None:
     except TimeoutError:
         logger.warning(f"[MingChaoBQ·API] 等待超过 {limit}s，改用本地")
         return None
+    except OSError as e:
+        # 磁盘/文件被占用等本地 I/O 问题也要回退本地图，不能让戳一戳直接没反应
+        logger.warning(f"[MingChaoBQ·API] 下载或保存失败，改用本地: {e!r}")
+        return None
 
 
 async def _send_from_api(bot: Bot, data: ApiPic) -> None:

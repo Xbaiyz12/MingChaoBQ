@@ -180,7 +180,14 @@ class BqApiClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await proc.communicate()
+        try:
+            _, stderr = await proc.communicate()
+        except BaseException:
+            # 上层超时取消时 curl 还握着临时文件，先结束它释放句柄再抛
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+            raise
 
         if proc.returncode != 0 or not save_path.exists() or save_path.stat().st_size == 0:
             logger.warning(f"[MingChaoBQ·下载] curl 失败 rc={proc.returncode} {stderr.decode(errors='ignore')[:200]}")
